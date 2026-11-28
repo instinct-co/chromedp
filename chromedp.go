@@ -99,6 +99,11 @@ type Context struct {
 	keepOpenMu sync.Mutex
 	keepOpen   bool
 
+	// targetMu guards the write of Target when a Run attaches to the
+	// context's target, against the cancellation goroutine's read of it: the
+	// context can be cancelled while that attach is still in flight.
+	targetMu sync.Mutex
+
 	// allocated is closed when an allocated browser completely stops. If no
 	// browser needs to be allocated, the channel is simply not initialized
 	// and remains nil.
@@ -192,8 +197,11 @@ func NewContext(parent context.Context, opts ...ContextOption) (context.Context,
 			return
 		}
 
-		// Read Target once: the steps below must all see the same value.
+		// Read Target once, under targetMu: an attach may be setting it
+		// right now, and the steps below must all see the same value.
+		c.targetMu.Lock()
 		t := c.Target
+		c.targetMu.Unlock()
 		if t == nil {
 			// This is a new tab, but we didn't create it and attach
 			// to it yet. Nothing to do.
@@ -475,10 +483,13 @@ func (c *Context) attachTarget(ctx context.Context, targetID target.ID) error {
 		return err
 	}
 
-	c.Target, err = c.Browser.newExecutorForTarget(ctx, targetID, sessionID)
+	t, err := c.Browser.newExecutorForTarget(ctx, targetID, sessionID)
 	if err != nil {
 		return err
 	}
+	c.targetMu.Lock()
+	c.Target = t
+	c.targetMu.Unlock()
 
 	c.Target.listeners = append(c.Target.listeners, c.targetListeners...)
 	go c.Target.run(ctx)
