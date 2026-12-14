@@ -77,6 +77,10 @@ type Browser struct {
 	// cmdQueue is the outgoing command queue.
 	cmdQueue chan *cdproto.Message
 
+	// dropEnded and onDrop are WithDropEndedTargetMessages.
+	dropEnded bool
+	onDrop    func(sessionID target.SessionID, first bool)
+
 	// logging funcs
 	logf func(string, ...any)
 	errf func(string, ...any)
@@ -169,6 +173,7 @@ func (b *Browser) newExecutorForTarget(ctx context.Context, targetID target.ID, 
 		SessionID: sessionID,
 
 		messageQueue: make(chan *cdproto.Message, 1024),
+		done:         ctx.Done(),
 		frames:       make(map[cdp.FrameID]*cdp.Frame),
 		execContexts: make(map[cdp.FrameID]runtime.ExecutionContextID),
 		cur:          cdp.FrameID(targetID),
@@ -337,6 +342,12 @@ func (b *Browser) run(ctx context.Context) {
 				// A page we recently closed still sending events.
 				continue
 			}
+			if b.dropEnded {
+				if !b.routeOrDrop(ctx, page, m) {
+					return
+				}
+				continue
+			}
 
 			select {
 			case <-ctx.Done():
@@ -347,6 +358,34 @@ func (b *Browser) run(ctx context.Context) {
 		case <-b.LostConnection:
 			return // to avoid "write: broken pipe" errors
 		}
+	}
+}
+
+// routeOrDrop queues m on page, or drops it once page's run has ended
+// (WithDropEndedTargetMessages). It reports false when ctx is done.
+func (b *Browser) routeOrDrop(ctx context.Context, page *Target, m *cdproto.Message) bool {
+	select {
+	case <-page.done:
+		b.dropFor(page, m)
+		return true
+	default:
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case page.messageQueue <- m:
+	case <-page.done:
+		b.dropFor(page, m)
+	}
+	return true
+}
+
+// dropFor counts m, a message for page whose run has ended, as dropped.
+func (b *Browser) dropFor(page *Target, m *cdproto.Message) {
+	first := !page.dropped
+	page.dropped = true
+	if b.onDrop != nil {
+		b.onDrop(m.SessionID, first)
 	}
 }
 
@@ -381,6 +420,21 @@ func WithConsolef(f func(string, ...any)) BrowserOption {
 // to not use a timeout.
 func WithDialTimeout(d time.Duration) BrowserOption {
 	return func(b *Browser) { b.dialTimeout = d }
+}
+
+// WithDropEndedTargetMessages is a browser option that keeps the
+// connection's one loop from waiting on a target whose context has ended: a
+// message for that target's session is dropped instead of queued. Without
+// it, once such a context ends (a cancelled attach, a context marked with
+// KeepTargetOpen), nothing reads its target's queue; if the page sends more
+// messages than the queue holds (1,024) before its detach is read, the loop
+// waits on that queue for the life of the connection, and no command of any
+// target is written again. A target whose context is live is never dropped
+// from. onDrop, if not nil, is called on the loop's goroutine for each
+// dropped message, with its session ID and whether it is the first dropped
+// for that target; it must not block.
+func WithDropEndedTargetMessages(onDrop func(sessionID target.SessionID, first bool)) BrowserOption {
+	return func(b *Browser) { b.dropEnded, b.onDrop = true, onDrop }
 }
 
 // WithWSDialer dials the browser's websocket with the given gobwas/ws Dialer

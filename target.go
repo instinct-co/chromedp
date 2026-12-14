@@ -27,6 +27,15 @@ type Target struct {
 
 	messageQueue chan *cdproto.Message
 
+	// done is the Done channel of the context the target's run was given
+	// (attachTarget passes the same context to newExecutorForTarget and to
+	// run): once it is closed, nothing reads messageQueue any more.
+	done <-chan struct{}
+	// dropped is set by the browser's loop when it first drops a message
+	// for this target (WithDropEndedTargetMessages); only that loop reads
+	// or writes it.
+	dropped bool
+
 	// frameMu protects frames, execContexts, and cur.
 	frameMu sync.RWMutex
 	// frames is the set of encountered frames.
